@@ -1,0 +1,37 @@
+name: Verify SLP diagnostics
+on:
+  push:
+    branches: [ci/verify-551]
+permissions:
+  contents: read
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-latest, python: '3.11'}
+          - {os: windows-latest, python: '3.13'}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: d838f63ee727a51659d253ea8d1d026d8e4e12b4
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install test dependencies
+        run: uv sync --all-extras
+      - name: Install graphics libraries on Linux
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libegl-mesa0 libegl1 libopengl0 libgl1 libglx-mesa0
+      - name: Check style
+        run: |
+          uv run ruff check sleap_io tests
+          uv run ruff format --check --diff sleap_io tests
+      - name: Check the new cases and adjacent range checks
+        run: uv run pytest -v tests/io/test_slp.py -k "point_span or corrupt_ranges_raise or corrupt_legacy or mixed_skeleton or point_metadata_multi_skeleton"
+      - name: Run the full suite with coverage
+        run: uv run pytest --cov=sleap_io --cov-branch --cov-report=term --tb=short -q tests/
