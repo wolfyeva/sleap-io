@@ -1,37 +1,79 @@
-name: Verify SLP diagnostics
+name: Reproduce the 16 and 18 point split
 on:
   push:
     branches: [ci/verify-551]
 permissions:
   contents: read
 jobs:
-  verify:
+  reproduce:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - {os: ubuntu-latest, python: '3.11'}
-          - {os: windows-latest, python: '3.13'}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+        revision: [a7c150a2789681e0973932f97c962e075ee7ea6d, d838f63ee727a51659d253ea8d1d026d8e4e12b4]
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: d838f63ee727a51659d253ea8d1d026d8e4e12b4
+          ref: ${{ matrix.revision }}
           persist-credentials: false
       - uses: astral-sh/setup-uv@v7
         with:
-          python-version: ${{ matrix.python }}
-      - name: Install test dependencies
-        run: uv sync --all-extras
-      - name: Install graphics libraries on Linux
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libegl-mesa0 libegl1 libopengl0 libgl1 libglx-mesa0
-      - name: Check style
+          python-version: "3.12"
+      - name: Reproduce the original boundary shift in synthetic labels
+        env:
+          REVISION: ${{ matrix.revision }}
         run: |
-          uv run ruff check sleap_io tests
-          uv run ruff format --check --diff sleap_io tests
-      - name: Check the new cases and adjacent range checks
-        run: uv run pytest -v tests/io/test_slp.py -k "point_span or corrupt_ranges_raise or corrupt_legacy or mixed_skeleton or point_metadata_multi_skeleton"
-      - name: Run the full suite with coverage
-        run: uv run pytest --cov=sleap_io --cov-branch --cov-report=term --tb=short -q tests/
+          uv sync --all-extras
+          uv run python - <<'PY'
+          import os, tempfile
+          from pathlib import Path
+          import h5py
+          import numpy as np
+          import sleap_io as sio
+
+          fixed = os.environ["REVISION"] == "d838f63ee727a51659d253ea8d1d026d8e4e12b4"
+          skeleton = sio.Skeleton([f"point-{n}" for n in range(17)])
+          videos = [sio.Video("left.mp4"), sio.Video("right.mp4")]
+          def instance():
+              return sio.PredictedInstance.from_numpy(
+                  np.arange(34, dtype=float).reshape(17, 2), skeleton=skeleton, score=0.8
+              )
+          frames = [
+              sio.LabeledFrame(video=videos[0], frame_idx=0, instances=[instance()]),
+              sio.LabeledFrame(video=videos[1], frame_idx=33148, instances=[instance(), instance()]),
+          ]
+          labels = sio.Labels(frames, videos=videos, skeletons=[skeleton])
+          with tempfile.TemporaryDirectory() as temp:
+              for version in ("v2", "v3"):
+                  path = Path(temp) / (version + ".slp")
+                  sio.save_slp(labels, path, slp_version=version)
+                  assert len(sio.load_slp(path)[1].instances) == 2
+                  with h5py.File(path, "r+") as f:
+                      table = f["instances"]
+                      if version == "v2":
+                          rows = table[()]
+                          rows["point_id_end"][1] = 33
+                          rows["point_id_start"][2] = 33
+                          table[...] = rows
+                      else:
+                          table["point_id_end"][1] = 33
+                          table["point_id_start"][2] = 33
+                  before = path.read_bytes()
+                  for lazy in (False, True):
+                      try:
+                          result = sio.load_slp(path, lazy=lazy)
+                      except ValueError as exc:
+                          message = str(exc)
+                          print(version, "lazy" if lazy else "eager", message)
+                          if fixed:
+                              assert "2 affected" in message
+                              for row, span in [(1,16), (2,18)]:
+                                  assert f"row {row} (video=1, frame_idx=33148): /pred_points span {span}, expected 17" in message
+                          else:
+                              assert "broadcast" in message
+                      else:
+                          print(version, "load accepted", "lazy" if lazy else "eager")
+                          assert lazy and not fixed
+                      assert path.read_bytes() == before
+          PY
